@@ -1,59 +1,42 @@
 package com.cadence.app
 
+import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.CalendarMonth
-import androidx.compose.material.icons.rounded.NotificationsNone
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.ViewDay
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.cadence.app.ui.BottomTab
-import com.cadence.app.ui.CadenceViewModel
-import com.cadence.app.ui.CalendarViewMode
-import com.cadence.app.ui.components.ItemEditorSheet
-import com.cadence.app.ui.components.SearchOverlay
-import com.cadence.app.ui.screens.CalendarScreen
-import com.cadence.app.ui.screens.ManageScreen
-import com.cadence.app.ui.screens.RemindersScreen
-import com.cadence.app.ui.theme.CadenceColors
-import com.cadence.app.ui.theme.CadenceTheme
+import com.cadence.app.data.CalendarItemEntity
+import com.cadence.app.notifications.NotificationScheduler
+import com.cadence.app.ui.*
+import com.cadence.app.ui.theme.*
+
+private enum class ActiveScreen { HOME, EDITOR, SEARCH, SETTINGS }
 
 class MainActivity : ComponentActivity() {
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        val db = (application as CadenceApp).database
-
+        NotificationScheduler.ensureChannel(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
         setContent {
             CadenceTheme {
-                val vm: CadenceViewModel = viewModel(factory = CadenceViewModel.Factory(db))
-                CadenceRoot(vm = vm)
+                CadenceApp()
             }
         }
     }
@@ -61,147 +44,119 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CadenceRoot(vm: CadenceViewModel) {
-    val uiState by vm.uiState.collectAsState()
+private fun CadenceApp(vm: CadenceViewModel = viewModel()) {
+    val state by vm.uiState.collectAsState()
+    var activeTab by remember { mutableIntStateOf(0) }
+    var activeScreen by remember { mutableStateOf(ActiveScreen.HOME) }
+    var editingItem by remember { mutableStateOf<CalendarItemEntity?>(null) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Scaffold(
-            containerColor = CadenceColors.Canvas,
-            topBar = {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = CadenceColors.Canvas,
-                        titleContentColor = CadenceColors.TextPrimary
-                    ),
-                    title = {
-                        Text(
-                            text = when (uiState.activeTab) {
-                                BottomTab.CALENDAR -> "Cadence"
-                                BottomTab.REMINDERS -> "Reminders"
-                                BottomTab.MANAGE -> "Manage"
-                            },
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    },
-                    actions = {
-                        if (uiState.activeTab == BottomTab.CALENDAR) {
-                            IconButton(onClick = { vm.toggleCalendarViewMode() }) {
-                                Icon(
-                                    imageVector = if (uiState.calendarViewMode == CalendarViewMode.MONTH)
-                                        Icons.Rounded.ViewDay else Icons.Rounded.CalendarMonth,
-                                    contentDescription = "Switch Month/Day View",
-                                    tint = CadenceColors.AccentIndigo
-                                )
+    when (activeScreen) {
+        ActiveScreen.EDITOR -> {
+            ItemEditorScreen(
+                existingItem = editingItem,
+                defaultDate = state.selectedDate,
+                tags = state.tags,
+                onQuickCreateTag = { name, color -> vm.saveTag(name, color) },
+                onSave = { vm.saveItem(it) },
+                onDelete = editingItem?.let { item -> { vm.deleteItem(item) } },
+                onClose = { editingItem = null; activeScreen = ActiveScreen.HOME }
+            )
+        }
+        ActiveScreen.SEARCH -> {
+            SearchScreen(
+                state = state,
+                onQueryChange = vm::setSearchQuery,
+                onSelectTag = vm::setSearchTagFilter,
+                onSelectPriority = vm::setSearchPriorityFilter,
+                onToggleDone = vm::toggleCompletion,
+                onEditItem = { item -> editingItem = item; activeScreen = ActiveScreen.EDITOR },
+                onClose = { activeScreen = ActiveScreen.HOME }
+            )
+        }
+        ActiveScreen.SETTINGS -> {
+            SettingsScreen(
+                state = state,
+                vm = vm,
+                onClose = { activeScreen = ActiveScreen.HOME }
+            )
+        }
+        ActiveScreen.HOME -> {
+            Scaffold(
+                containerColor = ObsidianBg,
+                topBar = {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = ChromeSurface),
+                        title = {
+                            Text(
+                                text = if (activeTab == 0) "Cadence" else "Reminders",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        actions = {
+                            if (activeTab == 0) {
+                                IconButton(onClick = vm::toggleCalendarMode) {
+                                    Icon(
+                                        imageVector = if (state.isDailyView) Icons.Rounded.CalendarMonth else Icons.Rounded.ViewAgenda,
+                                        contentDescription = "Switch Month/Day",
+                                        tint = TealAccent
+                                    )
+                                }
+                            }
+                            IconButton(onClick = { activeScreen = ActiveScreen.SEARCH }) {
+                                Icon(Icons.Rounded.Search, contentDescription = "Search", tint = TextPrimary)
+                            }
+                            IconButton(onClick = { activeScreen = ActiveScreen.SETTINGS }) {
+                                Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = TextPrimary)
                             }
                         }
-                        IconButton(onClick = { vm.setSearchOpen(true) }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Search,
-                                contentDescription = "Search",
-                                tint = CadenceColors.TextPrimary
-                            )
-                        }
-                    }
-                )
-            },
-            bottomBar = {
-                NavigationBar(
-                    containerColor = CadenceColors.SurfaceNav
-                ) {
-                    BottomTab.entries.forEach { tab ->
-                        val icon = when (tab) {
-                            BottomTab.CALENDAR -> Icons.Rounded.CalendarMonth
-                            BottomTab.REMINDERS -> Icons.Rounded.NotificationsNone
-                            BottomTab.MANAGE -> Icons.Rounded.Tune
-                        }
-                        NavigationBarItem(
-                            selected = uiState.activeTab == tab,
-                            onClick = { vm.selectTab(tab) },
-                            icon = { Icon(icon, contentDescription = tab.label) },
-                            label = { Text(tab.label, fontSize = 11.sp) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = CadenceColors.AccentIndigo,
-                                selectedTextColor = CadenceColors.AccentIndigo,
-                                indicatorColor = CadenceColors.AccentIndigoDim,
-                                unselectedIconColor = CadenceColors.TextSecondary,
-                                unselectedTextColor = CadenceColors.TextSecondary
-                            )
-                        )
-                    }
-                }
-            },
-            floatingActionButton = {
-                if (uiState.activeTab != BottomTab.MANAGE) {
+                    )
+                },
+                floatingActionButton = {
                     FloatingActionButton(
-                        onClick = { vm.openNewItemSheet() },
-                        shape = CircleShape,
-                        containerColor = CadenceColors.AccentIndigo,
-                        contentColor = CadenceColors.Canvas
+                        onClick = { editingItem = null; activeScreen = ActiveScreen.EDITOR },
+                        containerColor = TealAccent,
+                        contentColor = Color(0xFF06201D)
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = "Add Item")
                     }
+                },
+                bottomBar = {
+                    NavigationBar(containerColor = ChromeSurface) {
+                        NavigationBarItem(
+                            selected = activeTab == 0,
+                            onClick = { activeTab = 0 },
+                            icon = { Icon(Icons.Rounded.CalendarMonth, contentDescription = "Calendar") },
+                            label = { Text("Calendar") }
+                        )
+                        NavigationBarItem(
+                            selected = activeTab == 1,
+                            onClick = { activeTab = 1 },
+                            icon = { Icon(Icons.Rounded.NotificationsActive, contentDescription = "Reminders") },
+                            label = { Text("Reminders") }
+                        )
+                    }
+                }
+            ) { pad ->
+                Box(modifier = Modifier.padding(pad)) {
+                    if (activeTab == 0) {
+                        CalendarTabScreen(
+                            state = state,
+                            onSelectDay = vm::selectDateAndOpenDay,
+                            onChangeDate = vm::selectDate,
+                            onToggleHoliday = vm::toggleDateHoliday,
+                            onToggleDone = vm::toggleCompletion,
+                            onEditItem = { item -> editingItem = item; activeScreen = ActiveScreen.EDITOR }
+                        )
+                    } else {
+                        RemindersTabScreen(
+                            state = state,
+                            onToggleDone = vm::toggleCompletion,
+                            onEditItem = { item -> editingItem = item; activeScreen = ActiveScreen.EDITOR }
+                        )
+                    }
                 }
             }
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                when (uiState.activeTab) {
-                    BottomTab.CALENDAR -> CalendarScreen(
-                        uiState = uiState,
-                        onPrevMonth = { vm.changeMonth(-1) },
-                        onNextMonth = { vm.changeMonth(1) },
-                        onPrevDay = { vm.changeDay(-1) },
-                        onNextDay = { vm.changeDay(1) },
-                        onJumpToday = { vm.jumpToToday() },
-                        onDayClickedInMonth = { vm.selectDateAndOpenDayView(it) },
-                        onToggleComplete = { id, date, done -> vm.toggleCompletion(id, date, done) },
-                        onEditItem = { vm.openEditItemSheet(it) }
-                    )
-                    BottomTab.REMINDERS -> RemindersScreen(
-                        uiState = uiState,
-                        onToggleComplete = { id, date, done -> vm.toggleCompletion(id, date, done) },
-                        onEditItem = { vm.openEditItemSheet(it) }
-                    )
-                    BottomTab.MANAGE -> ManageScreen(
-                        uiState = uiState,
-                        onAddCategory = { name, hex -> vm.addCategory(name, hex) },
-                        onToggleVisibility = { vm.toggleCategoryVisibility(it) },
-                        onDeleteCategory = { vm.deleteCategory(it) }
-                    )
-                }
-            }
-        }
-
-        if (uiState.isSearchOpen) {
-            SearchOverlay(
-                uiState = uiState,
-                onQueryChange = { vm.updateSearchQuery(it) },
-                onToggleCategory = { vm.toggleSearchCategory(it) },
-                onTogglePriority = { vm.toggleSearchPriority(it) },
-                onClose = { vm.setSearchOpen(false) },
-                onToggleComplete = { id, date, done -> vm.toggleCompletion(id, date, done) },
-                onEditItem = {
-                    vm.setSearchOpen(false)
-                    vm.openEditItemSheet(it)
-                }
-            )
-        }
-
-        if (uiState.isEditorOpen) {
-            ItemEditorSheet(
-                initialDate = uiState.selectedDate,
-                editingItem = uiState.editingItem,
-                categories = uiState.categories,
-                onDismiss = { vm.closeItemSheet() },
-                onDelete = { vm.deleteItem(it) },
-                onSave = { id, title, notes, type, date, start, end, catId, prio, chk, rec, interval ->
-                    vm.saveItem(id, title, notes, type, date, start, end, catId, prio, chk, rec, interval)
-                }
-            )
         }
     }
 }

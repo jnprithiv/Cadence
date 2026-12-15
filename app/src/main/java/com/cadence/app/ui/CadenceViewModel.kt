@@ -1,430 +1,210 @@
 package com.cadence.app.ui
 
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.cadence.app.data.CadenceDatabase
-import com.cadence.app.data.CalendarItemEntity
-import com.cadence.app.data.CategoryEntity
-import com.cadence.app.data.ItemType
-import com.cadence.app.data.OccurrenceCompletionEntity
-import com.cadence.app.data.Priority
-import com.cadence.app.data.RecurrenceType
-import com.cadence.app.data.latestOccurrenceOnOrBefore
-import com.cadence.app.data.occursOn
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
+import com.cadence.app.data.*
+import com.cadence.app.notifications.NotificationScheduler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.time.LocalDate
-import java.time.YearMonth
-
-enum class BottomTab(val label: String) {
-    CALENDAR("Calendar"),
-    REMINDERS("Reminders"),
-    MANAGE("Manage")
-}
-
-enum class CalendarViewMode {
-    MONTH,
-    DAY
-}
-
-data class ResolvedItem(
-    val item: CalendarItemEntity,
-    val category: CategoryEntity?,
-    val occurrenceDate: LocalDate,
-    val isCompleted: Boolean
-)
 
 data class CadenceUiState(
-    val activeTab: BottomTab = BottomTab.CALENDAR,
-    val calendarViewMode: CalendarViewMode = CalendarViewMode.MONTH,
+    val items: List<CalendarItemEntity> = emptyList(),
+    val tags: List<TagEntity> = emptyList(),
+    val logs: Map<Pair<Long, Long>, OccurrenceLogEntity> = emptyMap(),
+    val classSlots: List<ClassSlotEntity> = emptyList(),
+    val holidays: Map<Long, HolidayOverrideEntity> = emptyMap(),
+    val settings: AppSettingsEntity = AppSettingsEntity(),
     val selectedDate: LocalDate = LocalDate.now(),
-    val visibleMonth: YearMonth = YearMonth.now(),
-    val categories: List<CategoryEntity> = emptyList(),
-    val allItems: List<CalendarItemEntity> = emptyList(),
-    val completions: Map<Pair<Long, Long>, Boolean> = emptyMap(),
-    val isSearchOpen: Boolean = false,
+    val isDailyView: Boolean = false,
     val searchQuery: String = "",
-    val searchCategoryId: Long? = null,
-    val searchPriority: Priority? = null,
-    val isEditorOpen: Boolean = false,
-    val editingItem: CalendarItemEntity? = null
-) {
-    private val categoryMap: Map<Long, CategoryEntity>
-        get() = categories.associateBy { it.id }
-
-    private val visibleCategoryIds: Set<Long>
-        get() = categories.filter { it.isVisible }.map { it.id }.toSet()
-
-    fun isCompleted(itemId: Long, date: LocalDate): Boolean =
-        completions[itemId to date.toEpochDay()] == true
-
-    fun itemsForDate(date: LocalDate): List<ResolvedItem> {
-        val visibleIds = visibleCategoryIds
-        val catMap = categoryMap
-        return allItems
-            .asSequence()
-            .filter { visibleIds.isEmpty() || it.categoryId in visibleIds }
-            .filter { it.occursOn(date) }
-            .sortedBy { it.startTimeMinutes }
-            .map { entity ->
-                ResolvedItem(
-                    item = entity,
-                    category = catMap[entity.categoryId],
-                    occurrenceDate = date,
-                    isCompleted = isCompleted(entity.id, date)
-                )
-            }
-            .toList()
-    }
-
-    fun dotColorsForDate(date: LocalDate): List<Long> {
-        val visibleIds = visibleCategoryIds
-        val catMap = categoryMap
-        return allItems
-            .asSequence()
-            .filter { visibleIds.isEmpty() || it.categoryId in visibleIds }
-            .filter { it.occursOn(date) }
-            .mapNotNull { catMap[it.categoryId]?.colorHex ?: 0xFF7C8CFFL }
-            .distinct()
-            .take(4)
-            .toList()
-    }
-
-    fun overdueItems(today: LocalDate = LocalDate.now()): List<ResolvedItem> {
-        val yesterday = today.minusDays(1)
-        val catMap = categoryMap
-        return allItems
-            .asSequence()
-            .filter { it.showCheckbox }
-            .mapNotNull { item ->
-                val lastDue = item.latestOccurrenceOnOrBefore(yesterday) ?: return@mapNotNull null
-                if (isCompleted(item.id, lastDue)) return@mapNotNull null
-                ResolvedItem(
-                    item = item,
-                    category = catMap[item.categoryId],
-                    occurrenceDate = lastDue,
-                    isCompleted = false
-                )
-            }
-            .sortedWith(compareBy<ResolvedItem> { it.occurrenceDate }.thenBy { it.item.startTimeMinutes })
-            .toList()
-    }
-
-    fun upcomingCheckableItems(today: LocalDate = LocalDate.now()): List<ResolvedItem> {
-        val catMap = categoryMap
-        val windowEnd = today.plusDays(30)
-        val result = mutableListOf<ResolvedItem>()
-        for (item in allItems) {
-            if (!item.showCheckbox) continue
-            var cursor = today
-            while (!cursor.isAfter(windowEnd)) {
-                if (item.occursOn(cursor)) {
-                    result.add(
-                        ResolvedItem(
-                            item = item,
-                            category = catMap[item.categoryId],
-                            occurrenceDate = cursor,
-                            isCompleted = isCompleted(item.id, cursor)
-                        )
-                    )
-                    break
-                }
-                cursor = cursor.plusDays(1)
-            }
-        }
-        return result.sortedWith(
-            compareBy<ResolvedItem> { it.isCompleted }
-                .thenBy { it.occurrenceDate }
-                .thenBy { it.item.startTimeMinutes }
-        )
-    }
-
-    fun todaysDailyReminders(today: LocalDate = LocalDate.now()): List<ResolvedItem> {
-        val catMap = categoryMap
-        return allItems
-            .asSequence()
-            .filter { ItemType.fromString(it.itemType) == ItemType.DAILY_REMINDER }
-            .filter { it.occursOn(today) }
-            .sortedBy { it.startTimeMinutes }
-            .map { entity ->
-                ResolvedItem(
-                    item = entity,
-                    category = catMap[entity.categoryId],
-                    occurrenceDate = today,
-                    isCompleted = isCompleted(entity.id, today)
-                )
-            }
-            .toList()
-    }
-
-    fun searchResults(): List<ResolvedItem> {
-        val q = searchQuery.trim().lowercase()
-        val catMap = categoryMap
-        return allItems
-            .asSequence()
-            .filter { item ->
-                val matchesText = q.isEmpty() ||
-                    item.title.lowercase().contains(q) ||
-                    item.notes.lowercase().contains(q)
-                val matchesCat = searchCategoryId == null || item.categoryId == searchCategoryId
-                val matchesPrio = searchPriority == null || Priority.fromString(item.priority) == searchPriority
-                matchesText && matchesCat && matchesPrio
-            }
-            .sortedWith(compareByDescending<CalendarItemEntity> { it.dateEpochDay }.thenBy { it.startTimeMinutes })
-            .map { item ->
-                val date = LocalDate.ofEpochDay(item.dateEpochDay)
-                ResolvedItem(
-                    item = item,
-                    category = catMap[item.categoryId],
-                    occurrenceDate = date,
-                    isCompleted = isCompleted(item.id, date)
-                )
-            }
-            .toList()
-    }
-}
-
-private data class LocalNavState(
-    val activeTab: BottomTab = BottomTab.CALENDAR,
-    val calendarViewMode: CalendarViewMode = CalendarViewMode.MONTH,
-    val selectedDate: LocalDate = LocalDate.now(),
-    val visibleMonth: YearMonth = YearMonth.now(),
-    val isSearchOpen: Boolean = false,
-    val searchQuery: String = "",
-    val searchCategoryId: Long? = null,
-    val searchPriority: Priority? = null,
-    val isEditorOpen: Boolean = false,
-    val editingItem: CalendarItemEntity? = null
+    val searchTagId: Long? = null,
+    val searchPriority: Int? = null
 )
 
-class CadenceViewModel(private val db: CadenceDatabase) : ViewModel() {
+class CadenceViewModel(application: Application) : AndroidViewModel(application) {
+    private val dao = CadenceDatabase.getInstance(application).dao()
 
-    private val navState = MutableStateFlow(LocalNavState())
+    private val selectedDate = MutableStateFlow(LocalDate.now())
+    private val isDailyView = MutableStateFlow(false)
+    private val searchQuery = MutableStateFlow("")
+    private val searchTagId = MutableStateFlow<Long?>(null)
+    private val searchPriority = MutableStateFlow<Int?>(null)
 
-    val uiState: StateFlow<CadenceUiState> = combine(
-        navState,
-        db.categoryDao().observeAll(),
-        db.calendarItemDao().observeAll(),
-        db.occurrenceCompletionDao().observeAll()
-    ) { nav, categories, items, completions ->
-        CadenceUiState(
-            activeTab = nav.activeTab,
-            calendarViewMode = nav.calendarViewMode,
-            selectedDate = nav.selectedDate,
-            visibleMonth = nav.visibleMonth,
-            categories = categories,
-            allItems = items,
-            completions = completions.associate { (it.itemId to it.occurrenceEpochDay) to it.isCompleted },
-            isSearchOpen = nav.isSearchOpen,
-            searchQuery = nav.searchQuery,
-            searchCategoryId = nav.searchCategoryId,
-            searchPriority = nav.searchPriority,
-            isEditorOpen = nav.isEditorOpen,
-            editingItem = nav.editingItem
-        )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = CadenceUiState()
+    private val dataFlow = combine(
+        dao.observeAllItems(),
+        dao.observeTags(),
+        dao.observeOccurrenceLogs(),
+        ::Triple
     )
 
+    private val scheduleFlow = combine(
+        dao.observeClassSlots(),
+        dao.observeHolidayOverrides(),
+        dao.observeSettings(),
+        ::Triple
+    )
+
+    private val metaFlow = combine(
+        selectedDate,
+        isDailyView,
+        searchQuery,
+        searchTagId,
+        searchPriority
+    ) { date, daily, q, tagId, prio ->
+        UiMeta(date, daily, q, tagId, prio)
+    }
+
+    val uiState: StateFlow<CadenceUiState> = combine(dataFlow, scheduleFlow, metaFlow) { d, s, m ->
+        CadenceUiState(
+            items = d.first,
+            tags = d.second,
+            logs = d.third.associateBy { it.itemId to it.occurrenceEpochDay },
+            classSlots = s.first,
+            holidays = s.second.associateBy { it.epochDay },
+            settings = s.third ?: AppSettingsEntity(),
+            selectedDate = m.date,
+            isDailyView = m.daily,
+            searchQuery = m.q,
+            searchTagId = m.tagId,
+            searchPriority = m.prio
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CadenceUiState())
+
     init {
-        viewModelScope.launch {
-            if (db.categoryDao().count() == 0) {
-                db.categoryDao().insertAll(
-                    listOf(
-                        CategoryEntity(name = "Personal", colorHex = 0xFF7C8CFFL),
-                        CategoryEntity(name = "College", colorHex = 0xFF38BDF8L),
-                        CategoryEntity(name = "Assignments", colorHex = 0xFFFB7185L),
-                        CategoryEntity(name = "Health", colorHex = 0xFF34D399L),
-                        CategoryEntity(name = "Deadlines", colorHex = 0xFFFBBF24L)
-                    )
-                )
+        viewModelScope.launch(Dispatchers.IO) {
+            if (dao.getSettingsOnce() == null) {
+                dao.upsertSettings(AppSettingsEntity())
             }
+            NotificationScheduler.rescheduleAll(getApplication())
         }
     }
 
-    fun selectTab(tab: BottomTab) {
-        navState.update { it.copy(activeTab = tab) }
-    }
-
-    fun toggleCalendarViewMode() {
-        navState.update { state ->
-            val next = if (state.calendarViewMode == CalendarViewMode.MONTH) {
-                CalendarViewMode.DAY
-            } else {
-                CalendarViewMode.MONTH
-            }
-            state.copy(calendarViewMode = next)
+    private fun refreshAlarms() {
+        viewModelScope.launch(Dispatchers.IO) {
+            NotificationScheduler.rescheduleAll(getApplication())
         }
     }
 
-    fun selectDateAndOpenDayView(date: LocalDate) {
-        navState.update {
-            it.copy(
-                selectedDate = date,
-                visibleMonth = YearMonth.from(date),
-                calendarViewMode = CalendarViewMode.DAY
-            )
-        }
+    fun selectDateAndOpenDay(date: LocalDate) {
+        selectedDate.value = date
+        isDailyView.value = true
     }
 
     fun selectDate(date: LocalDate) {
-        navState.update {
-            it.copy(
-                selectedDate = date,
-                visibleMonth = YearMonth.from(date)
-            )
-        }
+        selectedDate.value = date
     }
 
-    fun jumpToToday() {
-        val today = LocalDate.now()
-        navState.update {
-            it.copy(selectedDate = today, visibleMonth = YearMonth.from(today))
-        }
+    fun toggleCalendarMode() {
+        isDailyView.value = !isDailyView.value
     }
 
-    fun changeMonth(delta: Long) {
-        navState.update { state ->
-            val nextMonth = state.visibleMonth.plusMonths(delta)
-            state.copy(visibleMonth = nextMonth)
-        }
+    fun setSearchQuery(q: String) { searchQuery.value = q }
+    fun setSearchTagFilter(id: Long?) { searchTagId.value = if (searchTagId.value == id) null else id }
+    fun setSearchPriorityFilter(p: Int?) { searchPriority.value = if (searchPriority.value == p) null else p }
+
+    fun saveItem(item: CalendarItemEntity) = viewModelScope.launch(Dispatchers.IO) {
+        dao.upsertItem(item)
+        refreshAlarms()
     }
 
-    fun changeDay(delta: Long) {
-        navState.update { state ->
-            val nextDate = state.selectedDate.plusDays(delta)
-            state.copy(selectedDate = nextDate, visibleMonth = YearMonth.from(nextDate))
-        }
+    fun deleteItem(item: CalendarItemEntity) = viewModelScope.launch(Dispatchers.IO) {
+        dao.deleteItem(item)
+        refreshAlarms()
     }
 
-    fun openNewItemSheet() {
-        navState.update { it.copy(isEditorOpen = true, editingItem = null) }
-    }
-
-    fun openEditItemSheet(item: CalendarItemEntity) {
-        navState.update { it.copy(isEditorOpen = true, editingItem = item) }
-    }
-
-    fun closeItemSheet() {
-        navState.update { it.copy(isEditorOpen = false, editingItem = null) }
-    }
-
-    fun setSearchOpen(open: Boolean) {
-        navState.update {
-            if (open) it.copy(isSearchOpen = true)
-            else it.copy(isSearchOpen = false, searchQuery = "", searchCategoryId = null, searchPriority = null)
-        }
-    }
-
-    fun updateSearchQuery(query: String) {
-        navState.update { it.copy(searchQuery = query) }
-    }
-
-    fun toggleSearchCategory(categoryId: Long) {
-        navState.update {
-            it.copy(searchCategoryId = if (it.searchCategoryId == categoryId) null else categoryId)
-        }
-    }
-
-    fun toggleSearchPriority(priority: Priority) {
-        navState.update {
-            it.copy(searchPriority = if (it.searchPriority == priority) null else priority)
-        }
-    }
-
-    fun saveItem(
-        existingId: Long,
-        title: String,
-        notes: String,
-        itemType: ItemType,
-        date: LocalDate,
-        startTimeMinutes: Int,
-        endTimeMinutes: Int?,
-        categoryId: Long,
-        priority: Priority,
-        showCheckbox: Boolean,
-        recurrenceType: RecurrenceType,
-        recurrenceIntervalDays: Int
-    ) {
-        if (title.isBlank()) return
-        viewModelScope.launch {
-            val entity = CalendarItemEntity(
-                id = existingId,
-                title = title.trim(),
-                notes = notes.trim(),
-                itemType = itemType.name,
-                dateEpochDay = date.toEpochDay(),
-                startTimeMinutes = startTimeMinutes,
-                endTimeMinutes = endTimeMinutes,
-                categoryId = categoryId,
-                priority = priority.name,
-                showCheckbox = showCheckbox,
-                recurrenceType = recurrenceType.name,
-                recurrenceIntervalDays = recurrenceIntervalDays.coerceAtLeast(1)
-            )
-            if (existingId == 0L) {
-                db.calendarItemDao().insert(entity)
-            } else {
-                db.calendarItemDao().update(entity)
+    fun toggleCompletion(item: CalendarItemEntity, occurrenceDate: LocalDate, newDone: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (item.recurrence == RecurrenceRule.NONE) {
+                dao.setItemCompleted(item.id, newDone)
             }
-            closeItemSheet()
-        }
-    }
-
-    fun deleteItem(item: CalendarItemEntity) {
-        viewModelScope.launch {
-            db.calendarItemDao().delete(item)
-            closeItemSheet()
-        }
-    }
-
-    fun toggleCompletion(itemId: Long, date: LocalDate, currentlyCompleted: Boolean) {
-        viewModelScope.launch {
-            if (currentlyCompleted) {
-                db.occurrenceCompletionDao().delete(itemId, date.toEpochDay())
-            } else {
-                db.occurrenceCompletionDao().upsert(
-                    OccurrenceCompletionEntity(
-                        itemId = itemId,
-                        occurrenceEpochDay = date.toEpochDay(),
-                        isCompleted = true
-                    )
+            dao.upsertOccurrenceLog(
+                OccurrenceLogEntity(
+                    itemId = item.id,
+                    occurrenceEpochDay = occurrenceDate.toEpochDay(),
+                    isCompleted = newDone,
+                    isSeenToday = newDone
+                )
+            )
+            if (newDone) {
+                NotificationScheduler.cancelRepeatAndNotification(
+                    getApplication(), item.id, occurrenceDate.toEpochDay()
                 )
             }
+            refreshAlarms()
         }
     }
 
-    fun addCategory(name: String, colorHex: Long) {
-        if (name.isBlank()) return
-        viewModelScope.launch {
-            db.categoryDao().insert(CategoryEntity(name = name.trim(), colorHex = colorHex))
+    fun saveTag(name: String, colorHex: Long) = viewModelScope.launch(Dispatchers.IO) {
+        val clean = name.trim()
+        if (clean.isNotEmpty()) {
+            dao.upsertTag(TagEntity(name = clean, colorHex = colorHex))
         }
     }
 
-    fun toggleCategoryVisibility(category: CategoryEntity) {
-        viewModelScope.launch {
-            db.categoryDao().update(category.copy(isVisible = !category.isVisible))
+    fun toggleTagVisibility(tag: TagEntity) = viewModelScope.launch(Dispatchers.IO) {
+        dao.setTagVisibility(tag.id, !tag.isVisible)
+    }
+
+    fun deleteTag(tag: TagEntity) = viewModelScope.launch(Dispatchers.IO) {
+        dao.deleteTag(tag)
+    }
+
+    fun updateSettings(transform: (AppSettingsEntity) -> AppSettingsEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = dao.getSettingsOnce() ?: AppSettingsEntity()
+            dao.upsertSettings(transform(current))
+            refreshAlarms()
         }
     }
 
-    fun deleteCategory(category: CategoryEntity) {
-        viewModelScope.launch {
-            db.categoryDao().delete(category)
+    fun toggleDateHoliday(date: LocalDate) = viewModelScope.launch(Dispatchers.IO) {
+        val settings = dao.getSettingsOnce() ?: AppSettingsEntity()
+        val overrides = dao.getAllHolidaysOnce().associateBy { it.epochDay }
+        val currentlyHoliday = RecurrenceEngine.isHoliday(date, settings, overrides)
+        dao.upsertHolidayOverride(
+            HolidayOverrideEntity(
+                epochDay = date.toEpochDay(),
+                isHoliday = !currentlyHoliday,
+                label = if (!currentlyHoliday) "Holiday" else "Working Day"
+            )
+        )
+        refreshAlarms()
+    }
+
+    fun deleteHolidayOverride(override: HolidayOverrideEntity) = viewModelScope.launch(Dispatchers.IO) {
+        dao.deleteHolidayOverride(override)
+        refreshAlarms()
+    }
+
+    fun saveClassSlot(slot: ClassSlotEntity) = viewModelScope.launch(Dispatchers.IO) {
+        dao.upsertClassSlot(slot)
+        refreshAlarms()
+    }
+
+    fun deleteClassSlot(slot: ClassSlotEntity) = viewModelScope.launch(Dispatchers.IO) {
+        dao.deleteClassSlot(slot)
+        refreshAlarms()
+    }
+
+    fun importTimetableJson(raw: String, onResult: (String) -> Unit) = viewModelScope.launch(Dispatchers.IO) {
+        val parsed = TimetableJsonCodec.importTimetable(raw)
+        parsed.onSuccess { slots ->
+            dao.replaceAllClassSlots(slots)
+            refreshAlarms()
+            onResult("Imported ${slots.size} class slots.")
+        }.onFailure { err ->
+            onResult("Import error: ${err.message}")
         }
     }
 
-    class Factory(private val db: CadenceDatabase) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return CadenceViewModel(db) as T
-        }
-    }
+    private data class UiMeta(
+        val date: LocalDate,
+        val daily: Boolean,
+        val q: String,
+        val tagId: Long?,
+        val prio: Int?
+    )
 }

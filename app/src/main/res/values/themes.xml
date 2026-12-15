@@ -1,7 +1,7 @@
 <resources>
     <style name="Theme.Cadence" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#0D0F14</item>
-        <item name="android:statusBarColor">#0D0F14</item>
-        <item name="android:navigationBarColor">#12151E</item>
+        <item name="android:statusBarColor">#11161F</item>
+        <item name="android:navigationBarColor">#11161F</item>
+        <item name="android:windowBackground">#0A0D12</item>
     </style>
 </resources>
